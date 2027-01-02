@@ -70,7 +70,7 @@ internal class LocalModelRunner(
         }
 
         fun cancel() {
-            if (::conversation.isInitialized) conversation.cancel()
+            if (::conversation.isInitialized) conversation.cancelProcess()
         }
 
         val answer = message.contents.toString().trim()
