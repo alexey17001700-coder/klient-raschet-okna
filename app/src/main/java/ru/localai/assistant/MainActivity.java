@@ -18,6 +18,7 @@ import android.view.View;
 import android.view.inputmethod.InputMethodManager;
 import android.content.Context;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -44,6 +45,20 @@ public final class MainActivity extends Activity {
     private static final int MUTED = Color.rgb(109, 120, 132);
     private static final int CANVAS = Color.rgb(244, 247, 250);
     private static final int BLUE = Color.rgb(66, 104, 238);
+    private static final String ACCESS_DOWNLOAD_MODEL = "access_download_model";
+    private static final String ACCESS_IMPORT_MODEL = "access_import_model";
+    private static final String ACCESS_EXTERNAL_LINKS = "access_external_links";
+    private static final String ACCESS_SMS_DRAFTS = "access_sms_drafts";
+    private static final String ACCESS_EMAIL_DRAFTS = "access_email_drafts";
+    private static final String ACCESS_UPDATE_CHECKS = "access_update_checks";
+    private static final String[] ACCESS_KEYS = {
+            ACCESS_DOWNLOAD_MODEL,
+            ACCESS_IMPORT_MODEL,
+            ACCESS_EXTERNAL_LINKS,
+            ACCESS_SMS_DRAFTS,
+            ACCESS_EMAIL_DRAFTS,
+            ACCESS_UPDATE_CHECKS
+    };
     private LinearLayout content;
     private LinearLayout messages;
     private ScrollView scroll;
@@ -56,11 +71,13 @@ public final class MainActivity extends Activity {
     private AtomicReference<HttpURLConnection> activeDownloadConnection =
             new AtomicReference<>();
     private boolean downloadInProgress;
+    private boolean updateCheckInProgress;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         showChat();
+        if (allows(ACCESS_UPDATE_CHECKS)) checkForUpdates(false);
     }
 
     private void showChat() {
@@ -188,7 +205,33 @@ public final class MainActivity extends Activity {
                 "SMS и письма открываются только как черновики во внешнем приложении. Перед открытием вы увидите адресата и точный текст; отправить сообщение можно только вручную.");
         addSectionTitle(body, "Инструкция помощника", "Базовые правила, которые будут переданы выбранной локальной модели.");
         addInfoCard(body, AssistantPolicy.SYSTEM_PROMPT, "Промпт");
-        addSectionTitle(body, "Статус", "Интернет используется только для загрузки модели. Чат работает локально. SMS и почта доступны только как подтверждаемые черновики; играми и GitHub приложение не управляет.");
+        addSectionTitle(body, "Разрешения возможностей",
+                "Отметьте, какие функции приложения разрешены. Настройки не отменяют системные подтверждения Android.");
+        CheckBox allAccess = new CheckBox(this);
+        allAccess.setText("Разрешить все возможности приложения");
+        allAccess.setTextColor(INK);
+        allAccess.setTextSize(15);
+        allAccess.setChecked(allPermissionsAllowed());
+        body.addView(allAccess);
+        TextView allAccessNote = text(
+                "Это включает перечисленные ниже функции, но не отключает подтверждение отправки сообщений, системные разрешения или защиту Android.",
+                12, MUTED);
+        allAccessNote.setPadding(dp(4), 0, dp(4), dp(10));
+        body.addView(allAccessNote);
+        addAccessToggle(body, "Скачивать модели из каталога", ACCESS_DOWNLOAD_MODEL, allAccess);
+        addAccessToggle(body, "Импортировать файлы моделей", ACCESS_IMPORT_MODEL, allAccess);
+        addAccessToggle(body, "Открывать внешние ссылки", ACCESS_EXTERNAL_LINKS, allAccess);
+        addAccessToggle(body, "Создавать черновики SMS", ACCESS_SMS_DRAFTS, allAccess);
+        addAccessToggle(body, "Создавать черновики электронной почты", ACCESS_EMAIL_DRAFTS, allAccess);
+        addAccessToggle(body, "Проверять обновления при запуске", ACCESS_UPDATE_CHECKS, allAccess);
+        bindFullAccessToggle(allAccess);
+        Button checkUpdates = button("Проверить обновления", BLUE);
+        LinearLayout.LayoutParams updateParams = new LinearLayout.LayoutParams(-1, dp(48));
+        updateParams.topMargin = dp(8);
+        updateParams.bottomMargin = dp(10);
+        body.addView(checkUpdates, updateParams);
+        checkUpdates.setOnClickListener(v -> checkForUpdates(true));
+        addSectionTitle(body, "Статус", "Чат работает локально. Интернет используется только для загрузки модели и проверки GitHub Releases. SMS и почта доступны только как подтверждаемые черновики; играми и GitHub приложение не управляет.");
 
         root.addView(settingsScroll, new LinearLayout.LayoutParams(-1, 0, 1));
         root.addView(navigation("settings"));
@@ -281,6 +324,11 @@ public final class MainActivity extends Activity {
     }
 
     private void openLink(String url) {
+        if (!allows(ACCESS_EXTERNAL_LINKS)) {
+            Toast.makeText(this, "Разрешите открытие внешних ссылок в настройках.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         } catch (android.content.ActivityNotFoundException exception) {
@@ -293,6 +341,10 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseModelFile() {
+        if (!allows(ACCESS_IMPORT_MODEL)) {
+            Toast.makeText(this, "Разрешите импорт моделей в настройках.", Toast.LENGTH_LONG).show();
+            return;
+        }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
@@ -347,6 +399,10 @@ public final class MainActivity extends Activity {
     }
 
     private void downloadModel() {
+        if (!allows(ACCESS_DOWNLOAD_MODEL)) {
+            Toast.makeText(this, "Разрешите скачивание моделей в настройках.", Toast.LENGTH_LONG).show();
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle("Перед загрузкой")
                 .setMessage("Проверьте лицензию модели, размер файла и возможности телефона на странице модели. Скачивание начнётся только после вашего подтверждения.")
@@ -484,6 +540,14 @@ public final class MainActivity extends Activity {
     }
 
     private void requestMessageDraft(boolean sms) {
+        String permission = sms ? ACCESS_SMS_DRAFTS : ACCESS_EMAIL_DRAFTS;
+        if (!allows(permission)) {
+            Toast.makeText(this, sms
+                    ? "Разрешите создание SMS-черновиков в настройках."
+                    : "Разрешите создание черновиков электронной почты в настройках.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(20), dp(8), dp(20), 0);
@@ -531,6 +595,105 @@ public final class MainActivity extends Activity {
             startActivity(intent);
         } catch (android.content.ActivityNotFoundException error) {
             Toast.makeText(this, "На устройстве нет приложения для этого черновика.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private boolean allows(String permission) {
+        return getPreferences(MODE_PRIVATE).getBoolean(
+                permission, ACCESS_UPDATE_CHECKS.equals(permission));
+    }
+
+    private boolean allPermissionsAllowed() {
+        for (String permission : ACCESS_KEYS) {
+            if (!allows(permission)) return false;
+        }
+        return true;
+    }
+
+    private void addAccessToggle(LinearLayout parent, String label, String permission,
+                                 CheckBox allAccess) {
+        CheckBox toggle = new CheckBox(this);
+        toggle.setText(label);
+        toggle.setTextColor(INK);
+        toggle.setTextSize(14);
+        toggle.setChecked(allows(permission));
+        toggle.setOnCheckedChangeListener((button, checked) -> {
+            getPreferences(MODE_PRIVATE).edit().putBoolean(permission, checked).apply();
+            allAccess.setOnCheckedChangeListener(null);
+            allAccess.setChecked(allPermissionsAllowed());
+            bindFullAccessToggle(allAccess);
+        });
+        parent.addView(toggle);
+    }
+
+    private void bindFullAccessToggle(CheckBox allAccess) {
+        allAccess.setOnCheckedChangeListener((button, checked) -> {
+            android.content.SharedPreferences.Editor editor =
+                    getPreferences(MODE_PRIVATE).edit();
+            for (String permission : ACCESS_KEYS) editor.putBoolean(permission, checked);
+            editor.apply();
+            showSettings();
+        });
+    }
+
+    private void checkForUpdates(boolean manual) {
+        if (!allows(ACCESS_UPDATE_CHECKS)) {
+            if (manual) Toast.makeText(this, "Разрешите проверку обновлений в настройках.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (updateCheckInProgress) return;
+        updateCheckInProgress = true;
+        modelExecutor.execute(() -> {
+            GitHubReleaseChecker.Release release = null;
+            String failure = null;
+            try {
+                release = GitHubReleaseChecker.check(BuildConfig.VERSION_NAME);
+            } catch (IOException error) {
+                failure = error.getMessage();
+            }
+            GitHubReleaseChecker.Release latest = release;
+            String errorMessage = failure;
+            mainHandler.post(() -> {
+                updateCheckInProgress = false;
+                if (isFinishing() || isDestroyed()) return;
+                if (errorMessage != null) {
+                    Toast.makeText(this, "Проверка обновлений не удалась: " + errorMessage,
+                            Toast.LENGTH_LONG).show();
+                } else if (latest == null) {
+                    if (manual) Toast.makeText(this,
+                            "Обновлений нет или релизы ещё не опубликованы.",
+                            Toast.LENGTH_SHORT).show();
+                } else {
+                    showUpdateDialog(latest);
+                }
+            });
+        });
+    }
+
+    private void showUpdateDialog(GitHubReleaseChecker.Release release) {
+        String message = "Доступна версия " + release.version + ".";
+        if (!release.notes.isEmpty()) message += "\n\n" + release.notes;
+        message += "\n\nAPK откроется в браузере. Загрузку и установку подтвердите в Android.";
+        new AlertDialog.Builder(this)
+                .setTitle("Доступно обновление")
+                .setMessage(message)
+                .setNegativeButton("Пропустить", null)
+                .setPositiveButton("Обновить", (dialog, which) -> openUpdateAsset(release))
+                .show();
+    }
+
+    private void openUpdateAsset(GitHubReleaseChecker.Release release) {
+        if (!allows(ACCESS_EXTERNAL_LINKS)) {
+            Toast.makeText(this, "Разрешите открытие внешних ссылок в настройках.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(release.apkUrl)));
+        } catch (android.content.ActivityNotFoundException error) {
+            Toast.makeText(this, "Не найдено приложение для загрузки APK.",
                     Toast.LENGTH_LONG).show();
         }
     }
