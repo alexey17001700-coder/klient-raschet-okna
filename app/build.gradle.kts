@@ -10,6 +10,10 @@ android {
     namespace = "ru.localai.assistant"
     compileSdk = 35
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
         applicationId = "ru.localai.assistant"
         minSdk = 26
