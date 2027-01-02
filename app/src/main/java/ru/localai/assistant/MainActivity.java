@@ -2,21 +2,33 @@ package ru.localai.assistant;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.content.BroadcastReceiver;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
+import android.os.SystemClock;
+import android.provider.Settings;
 import android.provider.OpenableColumns;
 import android.view.Gravity;
 import android.view.View;
 import android.view.inputmethod.InputMethodManager;
 import android.content.Context;
+import android.content.pm.PackageManager;
+import android.speech.RecognizerIntent;
+import android.speech.RecognitionListener;
+import android.speech.SpeechRecognizer;
+import android.speech.tts.TextToSpeech;
+import android.view.accessibility.AccessibilityManager;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -33,11 +45,15 @@ import java.io.InputStream;
 import java.util.Locale;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.net.HttpURLConnection;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
     private static final int MODEL_PICK_REQUEST = 1001;
@@ -51,6 +67,10 @@ public final class MainActivity extends Activity {
     private static final String ACCESS_SMS_DRAFTS = "access_sms_drafts";
     private static final String ACCESS_EMAIL_DRAFTS = "access_email_drafts";
     private static final String ACCESS_UPDATE_CHECKS = "access_update_checks";
+    private static final String PREF_CONFIRM_ACTIONS = "confirm_agent_actions";
+    private static final String PREF_SPEAK_REPLIES = "speak_replies";
+    private static final String PREF_CHAT_HISTORY = "agent_chat_history";
+    private static final String PREF_THINKING = "agent_thinking";
     private static final String[] ACCESS_KEYS = {
             ACCESS_DOWNLOAD_MODEL,
             ACCESS_IMPORT_MODEL,
@@ -66,7 +86,23 @@ public final class MainActivity extends Activity {
     private final List<ChatLine> chatHistory = new ArrayList<>();
     private final ExecutorService modelExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private LocalModelRunner modelRunner;
+    private volatile LocalModelRunner modelRunner;
+    private SpeechRecognizer speechRecognizer;
+    private TextToSpeech textToSpeech;
+    private EditText chatInput;
+    private TextView tokenCounter;
+    private Button nextStepButton;
+    private Button pauseButton;
+    private boolean agentActive;
+    private boolean agentPaused;
+    private boolean modelBusy;
+    private int chatSessionGeneration;
+    private String pendingAccessibilityRequest;
+    private boolean resultReceiverRegistered;
+    private boolean agentHasUiSnapshot;
+    private String agentSnapshotPackage = "";
+    private long agentSnapshotTime;
+    private BroadcastReceiver agentResultReceiver;
     private AtomicBoolean activeDownloadCancelled;
     private AtomicReference<HttpURLConnection> activeDownloadConnection =
             new AtomicReference<>();
@@ -76,6 +112,13 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        loadChatHistory();
+        registerAgentResultReceiver();
+        textToSpeech = new TextToSpeech(this, status -> {
+            if (status == TextToSpeech.SUCCESS) {
+                textToSpeech.setLanguage(Locale.forLanguageTag("ru-RU"));
+            }
+        });
         showChat();
         if (allows(ACCESS_UPDATE_CHECKS)) checkForUpdates(false);
     }
@@ -89,6 +132,14 @@ public final class MainActivity extends Activity {
                 : "Скачайте и импортируйте модель .litertlm", 13, MUTED);
         modelStatus.setPadding(dp(16), dp(12), dp(16), dp(12));
         root.addView(modelStatus);
+        CheckBox thinking = new CheckBox(this);
+        thinking.setText("Thinking (если поддерживается моделью)");
+        thinking.setTextColor(INK);
+        thinking.setTextSize(13);
+        thinking.setChecked(getPreferences(MODE_PRIVATE).getBoolean(PREF_THINKING, false));
+        thinking.setOnCheckedChangeListener((button, checked) ->
+                getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_THINKING, checked).apply());
+        root.addView(thinking);
 
         scroll = new ScrollView(this);
         messages = new LinearLayout(this);
@@ -96,80 +147,68 @@ public final class MainActivity extends Activity {
         messages.setPadding(dp(16), dp(8), dp(16), dp(16));
         scroll.addView(messages);
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        if (chatHistory.isEmpty()) {
-            chatHistory.add(new ChatLine(
-                    "Чат работает локально после импорта совместимой модели .litertlm. Выберите модель в каталоге.",
-                    false));
-        }
         for (ChatLine line : chatHistory) displayMessage(line.text, line.user);
 
-        LinearLayout toolRow = row();
-        Button sms = button("Черновик SMS", Color.rgb(228, 233, 241));
-        Button email = button("Черновик письма", Color.rgb(228, 233, 241));
-        Button model = button("Модель", BLUE);
-        sms.setTextColor(INK);
-        email.setTextColor(INK);
-        toolRow.addView(sms, new LinearLayout.LayoutParams(0, dp(44), 1));
-        LinearLayout.LayoutParams emailParams = new LinearLayout.LayoutParams(0, dp(44), 1);
-        emailParams.leftMargin = dp(6);
-        toolRow.addView(email, emailParams);
-        LinearLayout.LayoutParams modelParams = new LinearLayout.LayoutParams(dp(82), dp(44));
-        modelParams.leftMargin = dp(6);
-        toolRow.addView(model, modelParams);
-        sms.setOnClickListener(v -> requestMessageDraft(true));
-        email.setOnClickListener(v -> requestMessageDraft(false));
-        model.setOnClickListener(v -> showLibrary());
-        root.addView(toolRow);
+        LinearLayout sessionRow = row();
+        Button newChat = button("Новый чат", Color.rgb(228, 233, 241));
+        newChat.setTextColor(INK);
+        Button startAgent = button("Запустить агента", BLUE);
+        sessionRow.addView(newChat, new LinearLayout.LayoutParams(0, dp(44), 1));
+        LinearLayout.LayoutParams startParams = new LinearLayout.LayoutParams(0, dp(44), 1);
+        startParams.leftMargin = dp(6);
+        sessionRow.addView(startAgent, startParams);
+        root.addView(sessionRow);
+        newChat.setOnClickListener(v -> startNewChat());
+        startAgent.setOnClickListener(v -> startAgentSession());
 
         LinearLayout composer = row();
-        EditText input = new EditText(this);
-        input.setSingleLine(true);
-        input.setHint("Напишите сообщение");
-        input.setTextSize(15);
-        input.setPadding(dp(14), 0, dp(14), 0);
-        input.setBackground(background(Color.WHITE, 14, Color.rgb(226, 231, 238)));
-        composer.addView(input, new LinearLayout.LayoutParams(0, dp(50), 1));
+        chatInput = new EditText(this);
+        chatInput.setSingleLine(false);
+        chatInput.setMinLines(1);
+        chatInput.setMaxLines(4);
+        chatInput.setHint("Напишите сообщение");
+        chatInput.setTextSize(15);
+        chatInput.setPadding(dp(14), dp(8), dp(14), dp(8));
+        chatInput.setBackground(background(Color.WHITE, 14, Color.rgb(226, 231, 238)));
+        composer.addView(chatInput, new LinearLayout.LayoutParams(0, dp(50), 1));
+        Button voice = button("🎙", Color.rgb(228, 233, 241));
+        voice.setTextColor(INK);
+        LinearLayout.LayoutParams voiceParams = new LinearLayout.LayoutParams(dp(48), dp(50));
+        voiceParams.leftMargin = dp(6);
+        composer.addView(voice, voiceParams);
         Button send = button("Отправить", BLUE);
         LinearLayout.LayoutParams sendParams = new LinearLayout.LayoutParams(-2, dp(50));
         sendParams.leftMargin = dp(8);
         composer.addView(send, sendParams);
-        send.setOnClickListener(v -> {
-            String prompt = input.getText().toString().trim();
-            if (prompt.isEmpty()) return;
-            addMessage(prompt, true);
-            input.setText("");
-            ((InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE))
-                    .hideSoftInputFromWindow(input.getWindowToken(), 0);
-            if (!modelFile().isFile()) {
-                addMessage("Сначала скачайте и импортируйте совместимый .litertlm файл во вкладке «Модели и инструменты».", false);
-                return;
-            }
-            send.setEnabled(false);
-            modelStatus.setText("Модель загружается или отвечает…");
-            modelExecutor.execute(() -> {
-                String result;
-                boolean failed = false;
-                try {
-                    if (modelRunner == null) {
-                        modelRunner = new LocalModelRunner(modelFile(), getCacheDir());
-                    }
-                    result = modelRunner.respond(prompt);
-                } catch (Exception error) {
-                    failed = true;
-                    result = "Локальный запуск завершился ошибкой: " + error.getMessage();
-                }
-                String answer = result;
-                boolean requestFailed = failed;
-                mainHandler.post(() -> {
-                    send.setEnabled(true);
-                    modelStatus.setText(requestFailed ? "Ошибка запуска модели" : "Ответ создан на устройстве");
-                    addMessage(answer, false);
-                });
-            });
-        });
+        voice.setOnClickListener(v -> beginVoiceInput());
+        send.setOnClickListener(v -> submitChatMessage());
         root.addView(composer);
+        LinearLayout agentControls = row();
+        nextStepButton = button("Следующий шаг", Color.rgb(228, 233, 241));
+        nextStepButton.setTextColor(INK);
+        pauseButton = button("Пауза", Color.rgb(228, 233, 241));
+        pauseButton.setTextColor(INK);
+        Button stopAgent = button("Стоп", Color.rgb(255, 232, 232));
+        stopAgent.setTextColor(Color.rgb(160, 30, 30));
+        agentControls.addView(nextStepButton, new LinearLayout.LayoutParams(0, dp(44), 1));
+        LinearLayout.LayoutParams pauseParams = new LinearLayout.LayoutParams(0, dp(44), 1);
+        pauseParams.leftMargin = dp(6);
+        agentControls.addView(pauseButton, pauseParams);
+        LinearLayout.LayoutParams stopParams = new LinearLayout.LayoutParams(dp(72), dp(44));
+        stopParams.leftMargin = dp(6);
+        agentControls.addView(stopAgent, stopParams);
+        root.addView(agentControls);
+        nextStepButton.setEnabled(false);
+        nextStepButton.setOnClickListener(v -> requestNextAgentStep());
+        pauseButton.setEnabled(false);
+        pauseButton.setOnClickListener(v -> toggleAgentPause());
+        stopAgent.setOnClickListener(v -> stopAgentSession("Остановлено пользователем."));
+        tokenCounter = text("", 11, MUTED);
+        root.addView(tokenCounter);
+        updateTokenCounter();
         root.addView(navigation("chat"));
         setContentView(root);
+        updateAgentControls();
     }
 
     private void showLibrary() {
@@ -205,6 +244,49 @@ public final class MainActivity extends Activity {
                 "SMS и письма открываются только как черновики во внешнем приложении. Перед открытием вы увидите адресата и точный текст; отправить сообщение можно только вручную.");
         addSectionTitle(body, "Инструкция помощника", "Базовые правила, которые будут переданы выбранной локальной модели.");
         addInfoCard(body, AssistantPolicy.SYSTEM_PROMPT, "Промпт");
+        addSectionTitle(body, "Личный помощник",
+                "Accessibility запрашивается только для чтения дерева или выполнения подтверждённого действия.");
+        Button accessibilitySettings = button(
+                isAccessibilityEnabled() ? "Accessibility включён · настройки" : "Включить Accessibility",
+                isAccessibilityEnabled() ? Color.rgb(228, 233, 241) : BLUE);
+        if (isAccessibilityEnabled()) accessibilitySettings.setTextColor(INK);
+        addSettingsButton(body, accessibilitySettings);
+        accessibilitySettings.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            } catch (android.content.ActivityNotFoundException error) {
+                Toast.makeText(this, "Не удалось открыть настройки Accessibility.",
+                        Toast.LENGTH_LONG).show();
+            }
+        });
+        CheckBox confirmEach = new CheckBox(this);
+        confirmEach.setText("Запрашивать подтверждение каждого действия");
+        confirmEach.setTextColor(INK);
+        confirmEach.setChecked(getPreferences(MODE_PRIVATE)
+                .getBoolean(PREF_CONFIRM_ACTIONS, true));
+        confirmEach.setOnCheckedChangeListener((button, checked) ->
+                getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_CONFIRM_ACTIONS, checked).apply());
+        body.addView(confirmEach);
+        TextView confirmationNote = text(
+                "Даже если выключить эту настройку, нажатия, ввод текста и запуск приложений всегда требуют подтверждения. Без подтверждения могут выполняться только чтение экрана и finish.",
+                12, MUTED);
+        confirmationNote.setPadding(dp(4), 0, dp(4), dp(10));
+        body.addView(confirmationNote);
+        CheckBox speakReplies = new CheckBox(this);
+        speakReplies.setText("Озвучивать ответы локальной модели");
+        speakReplies.setTextColor(INK);
+        speakReplies.setChecked(getPreferences(MODE_PRIVATE).getBoolean(PREF_SPEAK_REPLIES, false));
+        speakReplies.setOnCheckedChangeListener((button, checked) ->
+                getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_SPEAK_REPLIES, checked).apply());
+        body.addView(speakReplies);
+        Button microphonePermission = button("Разрешение микрофона", Color.rgb(228, 233, 241));
+        microphonePermission.setTextColor(INK);
+        addSettingsButton(body, microphonePermission);
+        microphonePermission.setOnClickListener(v -> requestMicrophonePermission());
+        Button notificationPermission = button("Уведомления и служба агента", Color.rgb(228, 233, 241));
+        notificationPermission.setTextColor(INK);
+        addSettingsButton(body, notificationPermission);
+        notificationPermission.setOnClickListener(v -> requestNotificationPermission());
         addSectionTitle(body, "Разрешения возможностей",
                 "Отметьте, какие функции приложения разрешены. Настройки не отменяют системные подтверждения Android.");
         CheckBox allAccess = new CheckBox(this);
@@ -236,6 +318,12 @@ public final class MainActivity extends Activity {
         root.addView(settingsScroll, new LinearLayout.LayoutParams(-1, 0, 1));
         root.addView(navigation("settings"));
         setContentView(root);
+    }
+
+    private void addSettingsButton(LinearLayout parent, Button button) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(46));
+        params.bottomMargin = dp(8);
+        parent.addView(button, params);
     }
 
     private LinearLayout baseScreen() {
@@ -296,10 +384,17 @@ public final class MainActivity extends Activity {
                     ? modelDisplayName() + " · " + modelFile().length() / (1024 * 1024) + " МБ"
                     : "Не установлена · требуется файл .litertlm", 12, MUTED);
             card.addView(state);
-            addCardButton(card, "Скачать модель на устройство", BLUE, v -> downloadModel());
-            addCardButton(card, "Импортировать скачанную модель", BLUE, v -> chooseModelFile());
-            addCardButton(card, "Скачать / открыть страницу модели", Color.rgb(228, 233, 241),
-                    v -> openLink(entry.url)).setTextColor(INK);
+            if (entry.name.startsWith("Gemma 4")) {
+                addCardButton(card, "Импортировать Gemma 4 E4B .litertlm", BLUE,
+                        v -> chooseModelFile());
+                addCardButton(card, "Найти модель", Color.rgb(228, 233, 241),
+                        v -> openLink(entry.url)).setTextColor(INK);
+            } else {
+                addCardButton(card, "Скачать модель на устройство", BLUE, v -> downloadModel());
+                addCardButton(card, "Импортировать скачанную модель", BLUE, v -> chooseModelFile());
+                addCardButton(card, "Скачать / открыть страницу модели", Color.rgb(228, 233, 241),
+                        v -> openLink(entry.url)).setTextColor(INK);
+            }
             addCardButton(card, "Runtime на GitHub", Color.rgb(228, 233, 241),
                     v -> openLink(entry.secondaryUrl)).setTextColor(INK);
         } else {
@@ -637,6 +732,508 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void submitChatMessage() {
+        String prompt = chatInput == null ? "" : chatInput.getText().toString().trim();
+        if (prompt.isEmpty()) return;
+        chatInput.setText("");
+        hideKeyboard(chatInput);
+        addMessage(prompt, true);
+        requestModelResponse(prompt);
+    }
+
+    private void requestModelResponse(String prompt) {
+        if (!modelFile().isFile()) {
+            addMessage("Сначала импортируйте совместимый .litertlm-файл во вкладке «Модели и инструменты».",
+                    false);
+            return;
+        }
+        setChatBusy(true);
+        if (modelStatus != null) modelStatus.setText("Локальная модель отвечает…");
+        List<SavedTurn> history = new ArrayList<>();
+        for (int i = 0; i < Math.max(0, chatHistory.size() - 1); i++) {
+            ChatLine line = chatHistory.get(i);
+            if (!line.text.isEmpty()) history.add(new SavedTurn(line.user ? "user" : "assistant", line.text));
+        }
+        boolean thinkingEnabled = getPreferences(MODE_PRIVATE).getBoolean(PREF_THINKING, false);
+        int sessionGeneration = chatSessionGeneration;
+        modelExecutor.execute(() -> {
+            ModelReply reply = null;
+            String failure = null;
+            try {
+                if (modelRunner == null) {
+                    modelRunner = new LocalModelRunner(modelFile(), getCacheDir(), history);
+                }
+                reply = modelRunner.respond(prompt, thinkingEnabled);
+            } catch (Exception error) {
+                if (modelRunner != null) {
+                    try {
+                        modelRunner.close();
+                    } catch (Exception ignored) {
+                        // Keep the original inference error for the chat log.
+                    }
+                    modelRunner = null;
+                }
+                failure = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
+            }
+            ModelReply result = reply;
+            String errorMessage = failure;
+            mainHandler.post(() -> {
+                if (sessionGeneration != chatSessionGeneration) return;
+                setChatBusy(false);
+                if (modelStatus != null) modelStatus.setText(errorMessage == null
+                        ? "Ответ создан на устройстве" : "Ошибка запуска модели");
+                if (errorMessage != null) {
+                    addMessage("Локальный запуск завершился ошибкой: " + errorMessage, false);
+                    return;
+                }
+                String answer = result.getText().isEmpty() && result.getToolName() != null
+                        ? "Предлагается инструмент " + result.getToolName() + "." : result.getText();
+                addMessage(answer, false, result.getThinking());
+                if (!answer.isEmpty()
+                        && getPreferences(MODE_PRIVATE).getBoolean(PREF_SPEAK_REPLIES, false)
+                        && textToSpeech != null) {
+                    textToSpeech.speak(answer, TextToSpeech.QUEUE_FLUSH, null, "assistant-reply");
+                }
+                if (result.getToolName() != null) {
+                    try {
+                        JSONObject args = new JSONObject(result.getArgumentsJson() == null
+                                ? "{}" : result.getArgumentsJson());
+                        showActionCard(result.getToolName(), args);
+                    } catch (JSONException error) {
+                        addMessage("Инструмент не предложен: неверный JSON аргументов.", false);
+                    }
+                }
+                nextStepButton.setEnabled(agentActive && !agentPaused
+                        && result.getToolName() == null);
+            });
+        });
+    }
+
+    private void startNewChat() {
+        chatSessionGeneration++;
+        modelBusy = false;
+        stopAgentSession(null);
+        chatHistory.clear();
+        getPreferences(MODE_PRIVATE).edit().remove(PREF_CHAT_HISTORY).apply();
+        modelExecutor.execute(this::closeModelRunner);
+        showChat();
+    }
+
+    private void startAgentSession() {
+        String task = chatInput == null ? "" : chatInput.getText().toString().trim();
+        if (task.isEmpty()) {
+            Toast.makeText(this, "Сначала напишите задачу.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            pendingAgentTask = task;
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 503);
+            return;
+        }
+        beginAgentSession(task);
+    }
+
+    private String pendingAgentTask;
+
+    private void beginAgentSession(String task) {
+        if (!modelFile().isFile()) {
+            addMessage("Сначала импортируйте совместимый .litertlm-файл.", false);
+            return;
+        }
+        agentActive = true;
+        agentPaused = false;
+        agentHasUiSnapshot = false;
+        agentSnapshotPackage = "";
+        Intent service = new Intent(this, AgentForegroundService.class);
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(service);
+        else startService(service);
+        chatInput.setText("");
+        addMessage(task, true);
+        requestModelResponse(task);
+        updateAgentControls();
+    }
+
+    private void requestNextAgentStep() {
+        if (!agentActive || agentPaused) return;
+        nextStepButton.setEnabled(false);
+        String prompt = "Используй результаты предыдущих подтверждённых действий. Предложи ровно один следующий инструмент или вызови finish. Если нужно понять экран, сначала вызови get_ui_tree. Не выполняй действие самостоятельно.";
+        addMessage(prompt, true);
+        requestModelResponse(prompt);
+    }
+
+    private void toggleAgentPause() {
+        if (!agentActive) return;
+        agentPaused = !agentPaused;
+        updateAgentControls();
+        addMessage(agentPaused ? "Агент поставлен на паузу." : "Агент продолжен. Следующий шаг запускается вручную.",
+                false);
+    }
+
+    private void stopAgentSession(String reason) {
+        if (agentActive && modelRunner != null) {
+            try {
+                modelRunner.cancel();
+            } catch (Exception ignored) {
+                // A model that is not decoding has nothing to cancel.
+            }
+        }
+        agentActive = false;
+        agentPaused = false;
+        stopService(new Intent(this, AgentForegroundService.class));
+        updateAgentControls();
+        if (reason != null && !reason.isEmpty()) addMessage(reason, false);
+    }
+
+    private void updateAgentControls() {
+        if (nextStepButton == null || pauseButton == null) return;
+        nextStepButton.setEnabled(agentActive && !agentPaused && !modelBusy);
+        pauseButton.setEnabled(agentActive && !modelBusy);
+        pauseButton.setText(agentPaused ? "Продолжить" : "Пауза");
+    }
+
+    private void setChatBusy(boolean busy) {
+        modelBusy = busy;
+        if (chatInput != null) chatInput.setEnabled(!busy);
+        updateAgentControls();
+    }
+
+    private void showActionCard(String toolName, JSONObject rawArguments) {
+        ToolRegistry.Tool tool = ToolRegistry.get(toolName);
+        if (tool == null) {
+            addMessage("Неизвестный инструмент отклонён: " + toolName, false);
+            return;
+        }
+        final JSONObject arguments;
+        try {
+            arguments = tool.validate(rawArguments);
+        } catch (JSONException error) {
+            addMessage("Предложенное действие отклонено: " + error.getMessage(), false);
+            return;
+        }
+        LinearLayout box = card();
+        TextView title = text("Агент хочет: " + tool.name(), 15, INK);
+        title.setTypeface(null, Typeface.BOLD);
+        box.addView(title);
+        box.addView(text(tool.description(), 12, MUTED));
+        TextView argsView = text(arguments.toString(), 12, INK);
+        argsView.setPadding(0, dp(8), 0, dp(8));
+        box.addView(argsView);
+        LinearLayout buttons = row();
+        Button execute = button("Выполнить", BLUE);
+        Button cancel = button("Отмена", Color.rgb(228, 233, 241));
+        cancel.setTextColor(INK);
+        buttons.addView(execute, new LinearLayout.LayoutParams(0, dp(44), 1));
+        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(0, dp(44), 1);
+        cancelParams.leftMargin = dp(8);
+        buttons.addView(cancel, cancelParams);
+        box.addView(buttons);
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(-1, -2);
+        cardParams.bottomMargin = dp(10);
+        messages.addView(box, cardParams);
+        scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+
+        execute.setOnClickListener(v -> {
+            addMessage("Подтверждено: " + tool.name() + " " + arguments, false);
+            execute.setEnabled(false);
+            cancel.setEnabled(false);
+            ToolRegistry.execute(this, tool.name(), arguments);
+        });
+        cancel.setOnClickListener(v -> {
+            execute.setEnabled(false);
+            cancel.setEnabled(false);
+            addMessage("Действие отменено: " + tool.name(), false);
+            nextStepButton.setEnabled(agentActive && !agentPaused);
+        });
+
+        boolean readOnly = "get_ui_tree".equals(toolName) || "finish".equals(toolName);
+        boolean confirmEach = getPreferences(MODE_PRIVATE).getBoolean(PREF_CONFIRM_ACTIONS, true);
+        if (!confirmEach && readOnly) execute.performClick();
+    }
+
+    void executeToolFromRegistry(String toolName, JSONObject arguments) {
+        if ("finish".equals(toolName)) {
+            String reason = arguments.optString("reason", "Задача завершена.");
+            addMessage("Агент завершил задачу: " + reason, false);
+            stopAgentSession(null);
+            return;
+        }
+
+        void addToolLog(String text) {
+            addMessage(text, false);
+        }
+        if (!"get_ui_tree".equals(toolName) && !isUiSnapshotCurrent()) {
+            addMessage("Действие не выполнено: сначала запросите актуальное UI-дерево.",
+                    false);
+            nextStepButton.setEnabled(agentActive && !agentPaused);
+            return;
+        }
+        if ("open_app".equals(toolName)) {
+            agentHasUiSnapshot = false;
+            agentSnapshotPackage = "";
+            openApp(arguments.optString("package_name", ""));
+            return;
+        }
+        if (!"get_ui_tree".equals(toolName)) agentHasUiSnapshot = false;
+        if (!isAccessibilityEnabled()) {
+            addMessage("Accessibility выключен. Включите сервис в настройках и повторите шаг.",
+                    false);
+            nextStepButton.setEnabled(agentActive && !agentPaused);
+            return;
+        }
+        String requestId = UUID.randomUUID().toString();
+        Intent request = new Intent(AgentProtocol.REQUEST);
+        request.setPackage(getPackageName());
+        request.putExtra(AgentProtocol.EXTRA_REQUEST_ID, requestId);
+        request.putExtra(AgentProtocol.EXTRA_TOOL, toolName);
+        try {
+            if (!"get_ui_tree".equals(toolName)) {
+                arguments.put("expected_package", agentSnapshotPackage);
+            }
+        } catch (JSONException error) {
+            addMessage("Действие отклонено: не удалось проверить активное приложение.", false);
+            nextStepButton.setEnabled(agentActive && !agentPaused);
+            return;
+        }
+        request.putExtra(AgentProtocol.EXTRA_ARGUMENTS, arguments.toString());
+        pendingAccessibilityRequests.put(requestId, toolName);
+        sendBroadcast(request);
+        mainHandler.postDelayed(() -> {
+            if (pendingAccessibilityRequests.remove(requestId) != null) {
+                addMessage("Accessibility не ответил на запрос. Проверьте, что сервис включён.",
+                        false);
+                nextStepButton.setEnabled(agentActive && !agentPaused);
+            }
+        }, 8000);
+    }
+
+    private final java.util.Map<String, String> pendingAccessibilityRequests =
+            new java.util.HashMap<>();
+
+    private void openApp(String packageName) {
+        if (!packageName.matches("[A-Za-z0-9._]{3,255}")) {
+            addMessage("Запуск приложения отклонён: неверный package name.", false);
+            return;
+        }
+        try {
+            Intent launch = getPackageManager().getLaunchIntentForPackage(packageName);
+            if (launch == null) {
+                addMessage("Приложение не найдено или в нём нет launcher Activity: " + packageName,
+                        false);
+            } else {
+                startActivity(launch);
+                addMessage("Android получил запрос открыть приложение " + packageName + ".", false);
+            }
+        } catch (SecurityException | android.content.ActivityNotFoundException error) {
+            addMessage("Не удалось открыть приложение: " + error.getMessage(), false);
+        }
+        nextStepButton.setEnabled(agentActive && !agentPaused);
+    }
+
+    private boolean isUiSnapshotCurrent() {
+        return agentHasUiSnapshot && !agentSnapshotPackage.isEmpty()
+                && SystemClock.elapsedRealtime() - agentSnapshotTime <= 60_000;
+    }
+
+    private void registerAgentResultReceiver() {
+        agentResultReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String toolName = intent.getStringExtra(AgentProtocol.EXTRA_TOOL);
+                if ("stop_agent".equals(toolName)) {
+                    stopAgentSession("Сессию остановили кнопкой в уведомлении.");
+                    return;
+                }
+                String requestId = intent.getStringExtra(AgentProtocol.EXTRA_REQUEST_ID);
+                String completedTool = requestId == null ? null
+                        : pendingAccessibilityRequests.remove(requestId);
+                if (completedTool == null) return;
+                boolean success = intent.getBooleanExtra(AgentProtocol.EXTRA_SUCCESS, false);
+                String result = intent.getStringExtra(AgentProtocol.EXTRA_RESULT);
+                String log = (success ? "Результат: " : "Ошибка: ")
+                        + (result == null || result.isEmpty()
+                        ? (success ? "действие выполнено." : "действие не выполнено.") : result);
+                if (log.length() > 6000) log = log.substring(0, 6000) + "… (обрезано)";
+                addMessage(log, false);
+                if (success && "get_ui_tree".equals(completedTool)) {
+                    try {
+                        JSONObject tree = new JSONObject(result);
+                        agentSnapshotPackage = tree.optString("packageName", "");
+                        agentHasUiSnapshot = !agentSnapshotPackage.isEmpty();
+                        agentSnapshotTime = SystemClock.elapsedRealtime();
+                    } catch (JSONException error) {
+                        agentHasUiSnapshot = false;
+                        agentSnapshotPackage = "";
+                        addMessage("UI-дерево не удалось прочитать как JSON.", false);
+                    }
+                } else if (!"get_ui_tree".equals(completedTool)) {
+                    agentHasUiSnapshot = false;
+                    agentSnapshotPackage = "";
+                }
+                nextStepButton.setEnabled(agentActive && !agentPaused);
+            }
+        };
+        IntentFilter filter = new IntentFilter(AgentProtocol.RESULT);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(agentResultReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(agentResultReceiver, filter);
+        }
+        resultReceiverRegistered = true;
+    }
+
+    private boolean isAccessibilityEnabled() {
+        AccessibilityManager manager = (AccessibilityManager)
+                getSystemService(Context.ACCESSIBILITY_SERVICE);
+        if (manager == null) return false;
+        for (AccessibilityServiceInfo service : manager.getEnabledAccessibilityServiceList(
+                AccessibilityServiceInfo.FEEDBACK_ALL_MASK)) {
+            if (service.getResolveInfo() != null && service.getResolveInfo().serviceInfo != null
+                    && getPackageName().equals(service.getResolveInfo().serviceInfo.packageName)
+                    && AgentAccessibilityService.class.getName().equals(
+                    service.getResolveInfo().serviceInfo.name)) return true;
+        }
+        return false;
+    }
+
+    private void requestMicrophonePermission() {
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 501);
+        } else {
+            Toast.makeText(this, "Разрешение микрофона уже выдано.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 502);
+        } else {
+            Toast.makeText(this, "Разрешение уведомлений уже выдано.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 501) {
+            Toast.makeText(this, grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                    ? "Микрофон разрешён." : "Микрофон не разрешён.",
+                    Toast.LENGTH_SHORT).show();
+        } else if (requestCode == 502) {
+            Toast.makeText(this, grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                    ? "Уведомления разрешены." : "Уведомления не разрешены.",
+                    Toast.LENGTH_SHORT).show();
+        } else if (requestCode == 503) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                    && pendingAgentTask != null) {
+                String task = pendingAgentTask;
+                pendingAgentTask = null;
+                beginAgentSession(task);
+            } else {
+                pendingAgentTask = null;
+                Toast.makeText(this, "Для запуска агента разрешите уведомления.", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void beginVoiceInput() {
+        if (Build.VERSION.SDK_INT >= 23
+                && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 501);
+            return;
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            Toast.makeText(this, "На устройстве нет доступного распознавания речи.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (speechRecognizer != null) speechRecognizer.destroy();
+        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+        speechRecognizer.setRecognitionListener(new RecognitionListener() {
+            @Override public void onReadyForSpeech(Bundle params) {}
+            @Override public void onBeginningOfSpeech() {}
+            @Override public void onRmsChanged(float rmsdB) {}
+            @Override public void onBufferReceived(byte[] buffer) {}
+            @Override public void onEndOfSpeech() {}
+            @Override public void onError(int error) {
+                Toast.makeText(MainActivity.this, "Распознавание речи не выполнено (" + error + ").",
+                        Toast.LENGTH_SHORT).show();
+            }
+            @Override public void onResults(Bundle results) {
+                ArrayList<String> recognized = results.getStringArrayList(
+                        SpeechRecognizer.RESULTS_RECOGNITION);
+                if (recognized != null && !recognized.isEmpty() && chatInput != null) {
+                    chatInput.setText(recognized.get(0));
+                    chatInput.setSelection(chatInput.length());
+                }
+            }
+            @Override public void onPartialResults(Bundle partialResults) {}
+            @Override public void onEvent(int eventType, Bundle params) {}
+        });
+        Intent request = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        request.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        request.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ru-RU");
+        request.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+        speechRecognizer.startListening(request);
+    }
+
+    private void hideKeyboard(View view) {
+        Object service = getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (service instanceof InputMethodManager) {
+            ((InputMethodManager) service).hideSoftInputFromWindow(view.getWindowToken(), 0);
+        }
+    }
+
+    private void loadChatHistory() {
+        String stored = getPreferences(MODE_PRIVATE).getString(PREF_CHAT_HISTORY, "[]");
+        try {
+            JSONArray array = new JSONArray(stored);
+            for (int i = Math.max(0, array.length() - 80); i < array.length(); i++) {
+                JSONObject entry = array.getJSONObject(i);
+                chatHistory.add(new ChatLine(entry.optString("text", ""),
+                        entry.optBoolean("user", false), entry.optString("thinking", "")));
+            }
+        } catch (JSONException error) {
+            getPreferences(MODE_PRIVATE).edit().remove(PREF_CHAT_HISTORY).apply();
+            chatHistory.clear();
+        }
+    }
+
+    private void persistChatHistory() {
+        JSONArray array = new JSONArray();
+        int start = Math.max(0, chatHistory.size() - 80);
+        for (int i = start; i < chatHistory.size(); i++) {
+            ChatLine line = chatHistory.get(i);
+            JSONObject item = new JSONObject();
+            try {
+                item.put("text", line.text);
+                item.put("user", line.user);
+                item.put("thinking", line.thinking);
+            } catch (JSONException ignored) {
+                continue;
+            }
+            array.put(item);
+        }
+        getPreferences(MODE_PRIVATE).edit().putString(PREF_CHAT_HISTORY, array.toString()).apply();
+    }
+
+    private void updateTokenCounter() {
+        if (tokenCounter == null) return;
+        int characters = 0;
+        for (ChatLine line : chatHistory) characters += line.text.length();
+        tokenCounter.setText("Контекст: ≈" + Math.max(0, characters / 4)
+                + " токенов (оценка по длине текста)");
+    }
+
     private void checkForUpdates(boolean manual) {
         if (!allows(ACCESS_UPDATE_CHECKS)) {
             if (manual) Toast.makeText(this, "Разрешите проверку обновлений в настройках.",
@@ -701,15 +1298,32 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (activeDownloadCancelled != null) cancelModelDownload(activeDownloadCancelled);
+        if (modelRunner != null) {
+            try {
+                modelRunner.cancel();
+            } catch (Exception ignored) {
+                // Closing the runner below is still safe if there is no active decode.
+            }
+        }
         modelExecutor.execute(this::closeModelRunner);
         modelExecutor.shutdown();
+        stopService(new Intent(this, AgentForegroundService.class));
+        if (resultReceiverRegistered) unregisterReceiver(agentResultReceiver);
+        if (speechRecognizer != null) speechRecognizer.destroy();
+        if (textToSpeech != null) textToSpeech.shutdown();
         super.onDestroy();
     }
 
     private void addMessage(String value, boolean user) {
-        ChatLine line = new ChatLine(value, user);
+        addMessage(value, user, "");
+    }
+
+    private void addMessage(String value, boolean user, String thinking) {
+        ChatLine line = new ChatLine(value, user, thinking == null ? "" : thinking);
         chatHistory.add(line);
         displayMessage(line.text, line.user);
+        persistChatHistory();
+        updateTokenCounter();
     }
 
     private void displayMessage(String value, boolean user) {
@@ -723,7 +1337,36 @@ public final class MainActivity extends Activity {
         params.gravity = user ? Gravity.END : Gravity.START;
         bubble.setMaxWidth(getResources().getDisplayMetrics().widthPixels * 3 / 4);
         messages.addView(bubble, params);
+        ChatLine line = findDisplayedLine(value, user);
+        if (line != null && !line.thinking.isEmpty()) {
+            LinearLayout thought = new LinearLayout(this);
+            thought.setOrientation(LinearLayout.VERTICAL);
+            Button toggle = button("Показать ход мыслей", Color.rgb(228, 233, 241));
+            toggle.setTextColor(INK);
+            TextView detail = text(line.thinking, 12, MUTED);
+            detail.setVisibility(View.GONE);
+            detail.setPadding(dp(10), dp(6), dp(10), dp(6));
+            toggle.setOnClickListener(v -> {
+                boolean show = detail.getVisibility() != View.VISIBLE;
+                detail.setVisibility(show ? View.VISIBLE : View.GONE);
+                toggle.setText(show ? "Скрыть ход мыслей" : "Показать ход мыслей");
+            });
+            thought.addView(toggle);
+            thought.addView(detail);
+            LinearLayout.LayoutParams thoughtParams =
+                    new LinearLayout.LayoutParams(-1, -2);
+            thoughtParams.bottomMargin = dp(8);
+            messages.addView(thought, thoughtParams);
+        }
         scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private ChatLine findDisplayedLine(String value, boolean user) {
+        for (int i = chatHistory.size() - 1; i >= 0; i--) {
+            ChatLine line = chatHistory.get(i);
+            if (line.user == user && line.text.equals(value)) return line;
+        }
+        return null;
     }
 
     private void addSectionTitle(String title, String subtitle) {
@@ -803,10 +1446,16 @@ public final class MainActivity extends Activity {
     private static final class ChatLine {
         final String text;
         final boolean user;
+        final String thinking;
 
         ChatLine(String text, boolean user) {
+            this(text, user, "");
+        }
+
+        ChatLine(String text, boolean user, String thinking) {
             this.text = text;
             this.user = user;
+            this.thinking = thinking;
         }
     }
 }

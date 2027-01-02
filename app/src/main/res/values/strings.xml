@@ -1,0 +1,3 @@
+<resources>
+    <string name="accessibility_service_description">По запросу в приложении читает описание активного экрана и выполняет только явно подтверждённое действие.</string>
+</resources>

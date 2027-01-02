@@ -7,9 +7,15 @@ final class ModelCatalog {
     static final List<Entry> MODELS = Arrays.asList(
             new Entry(
                     "Gemma 3 · 1B",
-                    "Компактная модель LiteRT-LM для Android. Проверьте размер файла, лицензию и свободную память перед загрузкой.",
+                    "Пример совместимой модели LiteRT-LM. Загрузка доступна из каталога; проверьте лицензию, размер файла и свободную память.",
                     "https://huggingface.co/litert-community/Gemma3-1B-IT",
                     "https://github.com/google-ai-edge/LiteRT-LM"
+            ),
+            new Entry(
+                    "Gemma 4 E4B · импорт",
+                    "Импортируйте готовый Gemma 4 E4B .litertlm, собранный для совместимой версии LiteRT-LM. Совместимость и память телефона зависят от конкретного файла.",
+                    "https://huggingface.co/models?search=Gemma%204%20E4B",
+                    "Откройте поиск и проверьте модель, лицензию и формат перед импортом."
             )
     );
 
